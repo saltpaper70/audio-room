@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Voice Room</title>
+
+<style>
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  background: #0f0f0f;
+  color: #fff;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 100vh;
+}
+
+#app {
+  width: 100%;
+  max-width: 420px;
+  padding: 16px;
+}
+
+.hidden { display: none; }
+
+input, button {
+  width: 100%;
+  padding: 12px;
+  margin: 6px 0;
+  font-size: 16px;
+}
+
+button {
+  background: #1e88e5;
+  border: none;
+  color: white;
+  cursor: pointer;
+}
+
+button.secondary {
+  background: #444;
+}
+
+#status {
+  margin-top: 10px;
+  font-size: 14px;
+  opacity: 0.85;
+}
+
+#roomInfo {
+  margin-top: 12px;
+  font-size: 14px;
+}
+
+#micStatus {
+  margin-top: 8px;
+  font-size: 13px;
+  color: #aaa;
+}
+</style>
+</head>
+
+<body>
+<div id="app">
+
+  <!-- LOGIN / JOIN -->
+  <div id="joinBox">
+    <input id="passwordInput" placeholder="Enter room / admin password">
+    <button onclick="handleEnter()">Enter</button>
+    <div id="status">No rooms exist for now.</div>
+  </div>
+
+  <!-- ADMIN PANEL -->
+  <div id="adminPanel" class="hidden">
+    <h3>Admin Controls</h3>
+    <input id="roomName" placeholder="Room name">
+    <input id="roomPass" placeholder="Room password (optional)">
+    <input id="maxUsers" type="number" min="2" max="10" placeholder="Max users (default 4)">
+    <button onclick="createRoom()">Create Room</button>
+  </div>
+
+  <!-- ROOM UI -->
+  <div id="roomUI" class="hidden">
+    <h3 id="roomTitle"></h3>
+    <div id="roomInfo"></div>
+
+    <button id="micBtn" onclick="toggleMic()">Mic OFF</button>
+    <button class="secondary" onclick="leaveRoom()">Exit Room</button>
+
+    <div id="micStatus">Your microphone is OFF. Audio is muted.</div>
+  </div>
+
+</div>
+
+<script>
+const WS_URL = location.origin.replace(/^http/, "ws");
+
+let ws;
+let isAdmin = false;
+let localStream;
+let peers = {};
+let micEnabled = false;
+
+// ---------- CONNECT ----------
+ws = new WebSocket(WS_URL);
+
+ws.onmessage = async e => {
+  const data = JSON.parse(e.data);
+
+  if (data.type === "ADMIN_OK") {
+    isAdmin = true;
+    document.getElementById("adminPanel").classList.remove("hidden");
+    document.getElementById("status").innerText = "Admin unlocked.";
+  }
+
+  if (data.type === "ROOM_CREATED") {
+    document.getElementById("status").innerText = "Room available.";
+  }
+
+  if (data.type === "JOINED") {
+    document.getElementById("joinBox").classList.add("hidden");
+    document.getElementById("adminPanel").classList.add("hidden");
+    document.getElementById("roomUI").classList.remove("hidden");
+
+    document.getElementById("roomTitle").innerText = data.name;
+    updateRoomInfo(data.count, data.maxUsers);
+
+    await startAudio();
+  }
+
+  if (data.type === "USER_COUNT") {
+    updateRoomInfo(data.count, data.maxUsers);
+  }
+
+  if (data.type === "SIGNAL") {
+    await handleSignal(data.payload);
+  }
+};
+
+// ---------- UI ----------
+function handleEnter() {
+  const pass = passwordInput.value.trim();
+  ws.send(JSON.stringify({ type: "ADMIN_AUTH", secret: pass }));
+  ws.send(JSON.stringify({ type: "JOIN_ROOM", password: pass }));
+}
+
+function createRoom() {
+  ws.send(JSON.stringify({
+    type: "CREATE_ROOM",
+    name: roomName.value || "Voice Room",
+    password: roomPass.value || null,
+    maxUsers: Number(maxUsers.value) || 4
+  }));
+}
+
+function updateRoomInfo(count, max) {
+  document.getElementById("roomInfo").innerText =
+    `Users: ${count} / ${max}`;
+}
+
+// ---------- AUDIO ----------
+async function startAudio() {
+  localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  localStream.getAudioTracks()[0].enabled = false;
+
+  micEnabled = false;
+  updateMicText();
+}
+
+function toggleMic() {
+  if (!localStream) return;
+
+  micEnabled = !micEnabled;
+  localStream.getAudioTracks()[0].enabled = micEnabled;
+
+  document.getElementById("micBtn").innerText =
+    micEnabled ? "Mic ON" : "Mic OFF";
+
+  updateMicText();
+}
+
+function updateMicText() {
+  document.getElementById("micStatus").innerText =
+    micEnabled
+      ? "Your microphone is ON. Audio is live."
+      : "Your microphone is OFF. Audio is muted.";
+}
+
+// ---------- WEBRTC ----------
+async function handleSignal({ from, sdp, candidate }) {
+  let pc = peers[from];
+  if (!pc) pc = createPeer(from);
+
+  if (sdp) {
+    await pc.setRemoteDescription(sdp);
+    if (sdp.type === "offer") {
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      ws.send(JSON.stringify({
+        type: "SIGNAL",
+        payload: { sdp: pc.localDescription }
+      }));
+    }
+  }
+
+  if (candidate) {
+    await pc.addIceCandidate(candidate);
+  }
+}
+
+function createPeer(id) {
+  const pc = new RTCPeerConnection();
+
+  localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+
+  pc.onicecandidate = e => {
+    if (e.candidate) {
+      ws.send(JSON.stringify({
+        type: "SIGNAL",
+        payload: { candidate: e.candidate }
+      }));
+    }
+  };
+
+  pc.ontrack = e => {
+    const audio = document.createElement("audio");
+    audio.srcObject = e.streams[0];
+    audio.autoplay = true;
+    document.body.appendChild(audio);
+  };
+
+  peers[id] = pc;
+  return pc;
+}
+
+function leaveRoom() {
+  location.reload();
+}
+</script>
+</body>
+</html>
